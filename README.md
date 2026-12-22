@@ -8,7 +8,8 @@
 
 ## 功能特性
 
-- **多 Key 轮询与去重**：从 `API_KEYS`（JSON 字符串数组）加载上游 Key，自动去除空白项并去重，按轮询顺序分发请求。
+- **多 Key 轮询与去重**：从 `API_KEYS`（JSON 字符串数组）加载上游 Key，自动去除空白项并去重，启动时随机打乱一次顺序后按轮询分发请求，避免重启后总是优先消耗前部 Key。
+- **全局与单 Key 并发节流保护**：借鉴 `ai-api` 的两项轻量级保护——通过 `GLOBAL_THROTTLE_INTERVAL` 控制全局最小发送间隔，通过 `KEY_THROTTLE_INTERVAL` 与单 Key 异步锁控制同一 Key 的并发排队与最小发送间隔；排队期间若 Key 被其他请求标为冷却，会自动跳过并切换下一个可用 Key。
 - **自动冷却与故障转移**：命中 `401` / `402` / `403` / `429` / `432` / `433` 或上游网络异常时，自动将当前 Key 放入冷却并切换到下一个 Key 重试。
   - `403` / `429`：冷却 `COOLDOWN_SECONDS`（默认 `60s`）。
   - `401` / `402` / `432` / `433`：冷却 `COOLDOWN_SECONDS * 10`（默认 `600s`）。
@@ -35,15 +36,19 @@ API_KEYS=["tvly-key-1","tvly-key-2","tvly-key-3"]
 BASE_URL="https://api.tavily.com"
 
 # 可选参数
+GLOBAL_THROTTLE_INTERVAL=0.5
+KEY_THROTTLE_INTERVAL=1.0
 COOLDOWN_SECONDS=60.0
 REQUEST_TIMEOUT=60.0
 ```
 
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `API_KEYS` | 是 | - | 上游 Tavily API Key 列表（JSON 字符串数组，不能为空，自动去重） |
+| `API_KEYS` | 是 | - | 上游 Tavily API Key 列表（JSON 字符串数组，不能为空，自动去重，启动时随机打乱一次顺序） |
 | `ALLOWED_TOKENS` | 否 | `[]` | 允许访问代理的客户端 Token 列表（JSON 字符串数组）；留空或 `[]` 时不校验 |
 | `BASE_URL` | 否 | `https://api.tavily.com` | 上游 Tavily API 地址，自动去除首尾引号与末尾 `/` |
+| `GLOBAL_THROTTLE_INTERVAL` | 否 | `0.5` | 全局最小发送间隔（秒）；`0` 表示禁用 |
+| `KEY_THROTTLE_INTERVAL` | 否 | `1.0` | 单 Key 最小发送间隔（秒）；`0` 表示禁用 |
 | `COOLDOWN_SECONDS` | 否 | `60.0` | 基础冷却时长（秒）；`403`/`429` 使用 `1×`，`401`/`402`/`432`/`433` 使用 `10×` |
 | `REQUEST_TIMEOUT` | 否 | `60.0` | 上游请求超时时长（秒） |
 

@@ -1,5 +1,8 @@
+import asyncio
 import json
+import math
 import os
+import random
 import threading
 import time
 from typing import Any
@@ -47,40 +50,103 @@ def _parse_str_list(env_name: str, *, required: bool = False) -> list[str]:
     return cleaned
 
 
+def _parse_non_negative_float(env_name: str, default: str) -> float:
+    raw = os.getenv(env_name, default).strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{env_name} must be a non-negative number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise RuntimeError(f"{env_name} must be finite and >= 0")
+    return value
+
+
 BASE_URL = _strip_quotes(os.getenv("BASE_URL", "https://api.tavily.com")).rstrip("/")
 ALLOWED_TOKENS = set(_parse_str_list("ALLOWED_TOKENS"))
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "60.0"))
-COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "60.0"))
+COOLDOWN_SECONDS = _parse_non_negative_float("COOLDOWN_SECONDS", "60.0")
+GLOBAL_THROTTLE_INTERVAL = _parse_non_negative_float("GLOBAL_THROTTLE_INTERVAL", "0.5")
+KEY_THROTTLE_INTERVAL = _parse_non_negative_float("KEY_THROTTLE_INTERVAL", "1.0")
 
 
 def _load_keys() -> list[str]:
-    return _parse_str_list("API_KEYS", required=True)
+    keys = _parse_str_list("API_KEYS", required=True)
+    random.shuffle(keys)
+    return keys
 
 
 class KeyPool:
-    def __init__(self, keys: list[str]) -> None:
+    def __init__(
+        self,
+        keys: list[str],
+        *,
+        global_throttle_interval: float = GLOBAL_THROTTLE_INTERVAL,
+        key_throttle_interval: float = KEY_THROTTLE_INTERVAL,
+    ) -> None:
         if not keys:
             raise RuntimeError("No Tavily API keys provided. Set API_KEYS")
         self._keys = keys
         self._lock = threading.Lock()
         self._index = 0
         self._cooldown_until: dict[str, float] = {}
+        self._global_throttle_interval = global_throttle_interval
+        self._key_throttle_interval = key_throttle_interval
+        self._global_throttle_lock = asyncio.Lock()
+        self._global_last_send_time: float | None = None
+        self._key_throttle_locks: dict[str, asyncio.Lock] = {k: asyncio.Lock() for k in keys}
+        self._key_last_send_time: dict[str, float] = {}
 
     def count(self) -> int:
         return len(self._keys)
 
-    def pick_order(self) -> list[str]:
+    def _is_cooling(self, key: str) -> bool:
+        with self._lock:
+            expire = self._cooldown_until.get(key)
+            if expire is None:
+                return False
+            if time.monotonic() >= expire:
+                self._cooldown_until.pop(key, None)
+                return False
+            return True
+
+    def pick_order(self) -> tuple[list[str], list[str]]:
         now = time.monotonic()
         with self._lock:
             n = len(self._keys)
             start = self._index
             self._index = (self._index + 1) % n
             rotated = [self._keys[(start + i) % n] for i in range(n)]
+            ready = [k for k in rotated if self._cooldown_until.get(k, 0.0) <= now]
+            cooling = [k for k in rotated if self._cooldown_until.get(k, 0.0) > now]
+        return ready, cooling
 
-        ready = [k for k in rotated if self._cooldown_until.get(k, 0.0) <= now]
-        cooling = [k for k in rotated if self._cooldown_until.get(k, 0.0) > now]
-        # Prefer healthy keys in round-robin order; fall back to cooling ones if all are cooling.
-        return ready + cooling
+    async def enforce_throttle(self, key: str, *, skip_if_cooling: bool = True) -> bool:
+        async with self._key_throttle_locks[key]:
+            if skip_if_cooling and self._is_cooling(key):
+                return False
+
+            if self._key_throttle_interval > 0 and key in self._key_last_send_time:
+                key_wait = (self._key_last_send_time[key] + self._key_throttle_interval) - time.monotonic()
+                if key_wait > 0:
+                    await asyncio.sleep(key_wait)
+                    if skip_if_cooling and self._is_cooling(key):
+                        return False
+
+            async with self._global_throttle_lock:
+                now = time.monotonic()
+                send_at = now
+                if self._global_last_send_time is not None and self._global_throttle_interval > 0:
+                    send_at = max(send_at, self._global_last_send_time + self._global_throttle_interval)
+                self._global_last_send_time = send_at
+                global_wait = send_at - now
+
+            if global_wait > 0:
+                await asyncio.sleep(global_wait)
+                if skip_if_cooling and self._is_cooling(key):
+                    return False
+
+            self._key_last_send_time[key] = time.monotonic()
+            return True
 
     def mark_cooldown(self, key: str, seconds: float = COOLDOWN_SECONDS) -> None:
         with self._lock:
@@ -167,7 +233,14 @@ async def proxy(
     last_resp: httpx.Response | None = None
     last_exc: Exception | None = None
 
-    for key in pool.pick_order():
+    ready, cooling = pool.pick_order()
+    # Prefer healthy keys (skipping any that entered cooldown while waiting);
+    # fall back to cooling ones if all keys are cooling.
+    candidates = [(k, True) for k in ready] + [(k, False) for k in cooling]
+
+    for key, skip_if_cooling in candidates:
+        if not await pool.enforce_throttle(key, skip_if_cooling=skip_if_cooling):
+            continue
         headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": content_type,
