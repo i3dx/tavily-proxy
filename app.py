@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import math
 import os
 import random
@@ -61,12 +62,33 @@ def _parse_non_negative_float(env_name: str, default: str) -> float:
     return value
 
 
+def _parse_log_level(env_name: str, default: str = "INFO") -> str:
+    level = _strip_quotes(os.getenv(env_name, default)).upper() or default
+    if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+        return default
+    return level
+
+
+def _mask_key(key: str) -> str:
+    if len(key) <= 6:
+        return "*" * len(key)
+    return f"**********{key[-6:]}"
+
+
 BASE_URL = _strip_quotes(os.getenv("BASE_URL", "https://api.tavily.com")).rstrip("/")
 ALLOWED_TOKENS = set(_parse_str_list("ALLOWED_TOKENS"))
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "60.0"))
 COOLDOWN_SECONDS = _parse_non_negative_float("COOLDOWN_SECONDS", "60.0")
 GLOBAL_THROTTLE_INTERVAL = _parse_non_negative_float("GLOBAL_THROTTLE_INTERVAL", "0.5")
 KEY_THROTTLE_INTERVAL = _parse_non_negative_float("KEY_THROTTLE_INTERVAL", "1.0")
+LOG_LEVEL = _parse_log_level("LOG_LEVEL", "INFO")
+
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    force=True,
+)
+logger = logging.getLogger("tavily-proxy")
 
 
 def _load_keys() -> list[str]:
@@ -191,11 +213,29 @@ def _check_proxy_auth(authorization: str | None, body_bytes: bytes, content_type
                 return
         except ValueError:
             pass
+    logger.warning("Rejected unauthorized proxy request")
     raise HTTPException(status_code=401, detail="Invalid proxy auth token")
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    logger.info(
+        "Tavily proxy initialized: keys=%d, upstream=%s, auth_enabled=%s, "
+        "global_throttle=%.2fs, key_throttle=%.2fs, cooldown=%.1fs, timeout=%.1fs, log_level=%s",
+        pool.count(),
+        BASE_URL,
+        bool(ALLOWED_TOKENS),
+        GLOBAL_THROTTLE_INTERVAL,
+        KEY_THROTTLE_INTERVAL,
+        COOLDOWN_SECONDS,
+        REQUEST_TIMEOUT,
+        LOG_LEVEL,
+    )
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    logger.info("Shutting down Tavily proxy HTTP client")
     await client.aclose()
 
 
@@ -227,7 +267,8 @@ async def proxy(
     content_type = request.headers.get("content-type", "application/json")
     _check_proxy_auth(authorization, body_bytes, content_type)
     client_name = request.headers.get("x-client-name", "tavily-proxy")
-    target_url = f"{BASE_URL}/{path.lstrip('/')}"
+    route_path = f"/{path.lstrip('/')}"
+    target_url = f"{BASE_URL}{route_path}"
     params = dict(request.query_params)
 
     last_resp: httpx.Response | None = None
@@ -237,16 +278,43 @@ async def proxy(
     # Prefer healthy keys (skipping any that entered cooldown while waiting);
     # fall back to cooling ones if all keys are cooling.
     candidates = [(k, True) for k in ready] + [(k, False) for k in cooling]
+    if not ready and cooling:
+        logger.warning(
+            "All %d keys are in cooldown for %s %s; falling back to cooling keys",
+            len(cooling),
+            request.method,
+            route_path,
+        )
 
+    attempt = 0
     for key, skip_if_cooling in candidates:
+        masked = _mask_key(key)
         if not await pool.enforce_throttle(key, skip_if_cooling=skip_if_cooling):
+            logger.info(
+                "Skipping key %s (entered cooldown while waiting, %s %s)",
+                masked,
+                request.method,
+                route_path,
+            )
             continue
+
+        attempt += 1
+        logger.info(
+            "Using API key (attempt %d/%d, %s %s, client=%s): %s",
+            attempt,
+            len(candidates),
+            request.method,
+            route_path,
+            client_name,
+            masked,
+        )
         headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": content_type,
             "X-Client-Name": client_name,
         }
         req_body = _prepare_body(body_bytes, content_type, key)
+        started_at = time.monotonic()
         try:
             resp = await client.request(
                 method=request.method,
@@ -256,16 +324,44 @@ async def proxy(
                 headers=headers,
             )
         except httpx.HTTPError as exc:
+            elapsed_ms = (time.monotonic() - started_at) * 1000
             last_exc = exc
+            logger.warning(
+                "Upstream error with key %s (attempt %d, %s %s, %.0fms): %s",
+                masked,
+                attempt,
+                request.method,
+                route_path,
+                elapsed_ms,
+                exc,
+            )
             continue
 
+        elapsed_ms = (time.monotonic() - started_at) * 1000
         last_resp = resp
         if resp.status_code in RETRY_STATUS_CODES:
             # Put exhausted/rate-limited key on cooldown (longer for 432/433 quota errors)
             cd = COOLDOWN_SECONDS * 10 if resp.status_code in {401, 402, 432, 433} else COOLDOWN_SECONDS
             pool.mark_cooldown(key, seconds=cd)
+            logger.warning(
+                "Key %s returned HTTP %d (%s %s, %.0fms); cooling down for %.1fs and retrying",
+                masked,
+                resp.status_code,
+                request.method,
+                route_path,
+                elapsed_ms,
+                cd,
+            )
             continue
 
+        logger.info(
+            "Request finished with key %s (%s %s, status=%d, %.0fms)",
+            masked,
+            request.method,
+            route_path,
+            resp.status_code,
+            elapsed_ms,
+        )
         return Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -273,9 +369,21 @@ async def proxy(
         )
 
     if last_resp is not None:
+        logger.error(
+            "All candidate keys exhausted for %s %s; returning last upstream status=%d",
+            request.method,
+            route_path,
+            last_resp.status_code,
+        )
         return Response(
             content=last_resp.content,
             status_code=last_resp.status_code,
             media_type=last_resp.headers.get("content-type", "application/json"),
         )
+    logger.error(
+        "All candidate keys failed for %s %s; returning 502: %s",
+        request.method,
+        route_path,
+        last_exc,
+    )
     return JSONResponse(status_code=502, content={"error": f"Upstream request failed: {last_exc}"})

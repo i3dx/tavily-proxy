@@ -40,6 +40,7 @@ GLOBAL_THROTTLE_INTERVAL=0.5
 KEY_THROTTLE_INTERVAL=1.0
 COOLDOWN_SECONDS=60.0
 REQUEST_TIMEOUT=60.0
+LOG_LEVEL=INFO
 ```
 
 | 变量 | 必填 | 默认值 | 说明 |
@@ -51,6 +52,7 @@ REQUEST_TIMEOUT=60.0
 | `KEY_THROTTLE_INTERVAL` | 否 | `1.0` | 单 Key 最小发送间隔（秒）；`0` 表示禁用 |
 | `COOLDOWN_SECONDS` | 否 | `60.0` | 基础冷却时长（秒）；`403`/`429` 使用 `1×`，`401`/`402`/`432`/`433` 使用 `10×` |
 | `REQUEST_TIMEOUT` | 否 | `60.0` | 上游请求超时时长（秒） |
+| `LOG_LEVEL` | 否 | `INFO` | 日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL`），默认输出带时间戳的业务日志与 `httpx` 上游请求日志 |
 
 > 在 Shell 中直接设置环境变量或使用 `docker run -e` 时，请用单引号包裹 JSON 数组，例如 `-e API_KEYS='["tvly-key-1","tvly-key-2"]'`。
 
